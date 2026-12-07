@@ -1,6 +1,6 @@
 {
   "telegram_enabled": true,
-  "ai_enabled": true,
+  "ai_enabled": false,
   "topics": {
     "ביטחון": true,
     "פוליטיקה": true,

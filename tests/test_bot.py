@@ -69,6 +69,7 @@ class Bot:
         self.ai = ai or (lambda req: {"events": []})
         self.api_key = api_key
         self.fetched, self.ai_calls, self.sent = [], [], []
+        self.manual = False   # ריצה מכפתור "סכם עכשיו" (SUMMARIZE_NOW=true)
 
     def il_day(self):
         return self.now.astimezone(nb.IL).strftime("%Y-%m-%d")
@@ -111,12 +112,12 @@ class Bot:
         def no_net(*a, **k):
             raise AssertionError("ניסיון גישה לרשת בבדיקה!")
 
-        env = {"TELEGRAM_BOT_TOKEN": "x", "TELEGRAM_CHAT_ID": "y", "ANTHROPIC_API_KEY": self.api_key}
+        env = {"TELEGRAM_BOT_TOKEN": "x", "TELEGRAM_CHAT_ID": "y", "ANTHROPIC_API_KEY": self.api_key,
+               "SUMMARIZE_NOW": "true" if self.manual else ""}
         d = self.dir
         with mock.patch.multiple(nb, STATE_FILE=os.path.join(d, "state.json"),
                                  SOURCES_FILE=os.path.join(d, "sources.json"),
                                  SETTINGS_FILE=os.path.join(d, "settings.json"),
-                                 REFRESH_FILE=os.path.join(d, "refresh.json"),
                                  DATA_DIR=os.path.join(d, "docs", "data"),
                                  datetime=FakeDT, fetch=self.fetch, claude_request=self.claude,
                                  tg_send=self.send), \
@@ -131,8 +132,6 @@ class Bot:
         p = os.path.join(self.dir, "docs", "data", name)
         return read_json(p) if os.path.exists(p) else None
 
-    def request_refresh(self, when):
-        write_json(os.path.join(self.dir, "refresh.json"), {"requested": when.isoformat()})
 
     def state(self):
         return read_json(os.path.join(self.dir, "state.json"))
@@ -504,43 +503,49 @@ class TestSchedule(unittest.TestCase):
         self.assertEqual(len(b.ai_calls), 1, "שגיאת API – לא ממשיכים לקריאה השנייה")
         self.assertGreaterEqual(len(b.state()["pending"]), n, "הידיעות נשארות לסיכום הבא")
 
-    def test_manual_refresh(self):
+    def test_manual_summary(self):
         b = Bot(self, il(2026, 11, 27, 11, 0), ai=ai_events(("sec", 2, "IL")))
-        b.request_refresh(il(2026, 11, 27, 10, 59))
+        b.manual = True
         b.run()
         self.assertEqual(len(b.summary_calls()), 1, "סכם עכשיו – מסכם מחוץ לשעות")
-        b.now = il(2026, 11, 27, 11, 2)
+        b.manual = False
+        b.now = il(2026, 11, 27, 11, 10)
         b.run()
-        self.assertEqual(len(b.summary_calls()), 1, "אותה בקשה לא מטופלת פעמיים")
-        b.request_refresh(il(2026, 11, 27, 11, 5))
-        b.now = il(2026, 11, 27, 11, 6)
+        self.assertEqual(len(b.summary_calls()), 1, "ריצה רגילה (cron) לא מסכמת")
+        b.manual = True
+        b.now = il(2026, 11, 27, 11, 12)
         b.run()
         self.assertEqual(len(b.summary_calls()), 1, "פחות מ-15 דקות מהסיכום הקודם – לא מסכם")
         self.assertIn("15", b.data("status.json")["summary"]["refresh_note"])
-        b.request_refresh(il(2026, 11, 27, 11, 20))
-        b.now = il(2026, 11, 27, 11, 21)
+        b.now = il(2026, 11, 27, 11, 20)
         b.run()
         self.assertGreaterEqual(len(b.summary_calls()), 2)
         self.assertEqual(b.state()["pending"], [])
-        self.assertEqual(b.data("status.json")["summary"]["refresh_note"], "")
+        sm = b.data("status.json")["summary"]
+        self.assertEqual(sm["refresh_note"], "")
+        self.assertEqual(datetime.fromisoformat(sm["refresh_at"]), il(2026, 11, 27, 11, 20))
 
-    def test_manual_refresh_stale_future_broken_or_ai_off(self):
-        b = Bot(self, il(2026, 11, 27, 11, 0))
-        b.request_refresh(il(2026, 11, 27, 8, 0))      # בקשה ישנה (3 שעות)
-        b.run()
-        b.request_refresh(il(2026, 11, 27, 12, 0))     # בקשה "מהעתיד"
-        b.now = il(2026, 11, 27, 11, 10)
-        b.run()
-        with open(os.path.join(b.dir, "refresh.json"), "w") as f:
-            f.write("{broken")
-        b.now = il(2026, 11, 27, 11, 20)
-        b.run()
-        self.assertEqual(b.ai_calls, [])
+    def test_manual_env_values_and_ai_off(self):
+        for val in ("", "false", "False", "1", "yes"):
+            b = Bot(self, il(2026, 11, 27, 11, 0))
+            with mock.patch.dict(os.environ, {"SUMMARIZE_NOW": val}):
+                b.manual = False
+                b.run()
+            self.assertEqual(b.ai_calls, [], f"SUMMARIZE_NOW={val!r} לא אמור לסכם")
         off = Bot(self, il(2026, 11, 27, 11, 0), settings={"ai_enabled": False})
-        off.request_refresh(il(2026, 11, 27, 10, 59))
+        off.manual = True
         off.run()
         self.assertEqual(off.ai_calls, [])
         self.assertIn("כבוי", off.data("status.json")["summary"]["refresh_note"])
+
+    def test_manual_respects_daily_cap(self):
+        st = {"seen": {}, "usage": {"version": nb.VERSION, "day": "2026-11-27", "health_day": "2026-11-27",
+                                    "week": "2026-W48", "w3": {"start": il(2026, 11, 27, 11).isoformat()},
+                                    "day_cost": nb.MAX_COST_PER_DAY, "cost_reset": nb.COST_RESET}}
+        b = Bot(self, il(2026, 11, 27, 11, 0), state=st)
+        b.manual = True
+        b.run()
+        self.assertEqual(b.ai_calls, [], "גם סכם עכשיו נעצר בתקרה היומית")
 
     def test_status_has_summary_info(self):
         b = Bot(self, il(2026, 11, 27, 17, 0)).run()
@@ -598,9 +603,22 @@ class TestSite(unittest.TestCase):
 
     def test_summarize_now_button(self):
         p = self.page()
-        self.assertIn('id="sumnow"', p)
-        self.assertIn("contents/refresh.json", p)
-        self.assertNotIn("dispatches", p, "סכם עכשיו לא צריך הרשאת Actions")
+        today = p[p.index('<section id="tab-today">'):p.index('<section id="tab-all"')]
+        self.assertIn('id="sumnow"', today, "הכפתור בלשונית היום, ליד סיכום היום")
+        self.assertIn("actions/workflows/news.yml/dispatches", p)
+        self.assertIn('inputs: {summarize: "true"}', p)
+        self.assertNotIn("refresh.json", p)
+
+    def test_only_actions_token_stored(self):
+        """v3.4: רק טוקן ה-Actions נשמר בטלפון. טוקן ההגדרות (Contents) – לעולם לא."""
+        p = self.page()
+        keys = set(re.findall(r'store\(\s*("[^"]+"|RTOK_KEY)\s*,\s*(?![\s]|null)', p))
+        self.assertEqual(keys, {"RTOK_KEY", '"theme"', '"tab"'}, f"נשמרים מפתחות לא צפויים: {keys}")
+        self.assertIn('var RTOK_KEY = "tn_actions_token"', p)
+        self.assertIsNone(re.search(r'store\([^)]*\$\("tok"\)', p), "טוקן ההגדרות נשמר")
+        self.assertIn('id="rtok" type="password" autocomplete="off"', p)
+        self.assertIn("Actions: Read and write", p)
+        self.assertNotIn("rtok().textContent", p)
 
     def test_csp_hash_matches_script(self):
         p = self.page()

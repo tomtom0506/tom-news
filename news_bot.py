@@ -22,13 +22,12 @@ from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from zoneinfo import ZoneInfo
 
-VERSION = "3.3.1"
+VERSION = "3.4.0"
 IL = ZoneInfo("Asia/Jerusalem")
 BASE = os.path.dirname(os.path.abspath(__file__))
 STATE_FILE = os.path.join(BASE, "state.json")
 SOURCES_FILE = os.path.join(BASE, "sources.json")
 SETTINGS_FILE = os.path.join(BASE, "settings.json")
-REFRESH_FILE = os.path.join(BASE, "refresh.json")   # בקשת "סכם עכשיו" מהאתר
 CHANGELOG_FILE = os.path.join(BASE, "CHANGELOG.md")
 CHANGELOG_KEEP = 5                 # כמה גרסאות מוצגות ב"מה חדש" באתר
 DATA_DIR = os.path.join(BASE, "docs", "data")
@@ -44,7 +43,6 @@ MAX_COST_PER_DAY = 0.10            # תקרת עלות יומית בדולרים
 SUMMARY_SLOTS = (7, 14, 22)        # סיכום AI רק בשעות האלה (שעון ישראל) – או בלחיצה על "סכם עכשיו"
 SUMMARY_WINDOW_H = 2               # אם הריצה בשעה המדויקת התפספסה – משלימים עד שעתיים אחרי
 MANUAL_MIN_GAP_MIN = 15            # "סכם עכשיו" לכל היותר פעם ב-15 דקות
-REFRESH_MAX_AGE_H = 2              # בקשת "סכם עכשיו" ישנה מזה – מתעלמים
 SUMMARY_MAX_CALLS = 2              # בכל סיכום: עד 2 קריאות (עד 50 ידיעות)
 PENDING_MAX = 150                  # תור ידיעות שממתינות לסיכום (החדשות נשמרות)
 PENDING_MAX_AGE = timedelta(hours=12)
@@ -604,7 +602,7 @@ def write_status(st, settings, settings_ok, sources, now):
                     "next": (next_summary(now) or now).isoformat(timespec="seconds"),
                     "last": u.get("last_ai"), "pending": len(st.get("pending", [])),
                     "manual_gap_min": MANUAL_MIN_GAP_MIN,
-                    "refresh_done": u.get("refresh_done"), "refresh_note": u.get("refresh_note", "")},
+                    "refresh_at": u.get("refresh_at"), "refresh_note": u.get("refresh_note", "")},
         "failed_sources": [names.get(s, s) for s in st.get("last_failed", [])],
         "settings_ok": settings_ok,
         "changelog": read_changelog(),
@@ -814,6 +812,7 @@ def main():
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     chat = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
     api_key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+    manual = os.environ.get("SUMMARIZE_NOW", "").strip().lower() == "true"   # מכפתור "סכם עכשיו"
     if not token or not chat:
         print("חסרים הסודות TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID")
         sys.exit(1)
@@ -831,14 +830,14 @@ def main():
     now = datetime.now(timezone.utc)
     events = prune_events(load_events(), now)
     try:
-        run(st, first_run, settings, sources, events, token, chat, api_key, now)
+        run(st, first_run, settings, sources, events, token, chat, api_key, now, manual)
     finally:   # שומרים תמיד – כדי שכל קריאת AI שבוצעה תיספר בתקרה גם אם משהו קרס
         save_state(st)
         _write_json("events.json", {"events": events})
         write_status(st, settings, settings_ok, sources, now)
 
 
-def run(st, first_run, settings, sources, events, token, chat, api_key, now):
+def run(st, first_run, settings, sources, events, token, chat, api_key, now, manual=False):
     src_names = {s["id"]: s["name"] for s in sources}
     src_by_id = {s["id"]: s for s in sources}
     today = now.astimezone(IL).strftime("%Y-%m-%d")
@@ -918,7 +917,7 @@ def run(st, first_run, settings, sources, events, token, chat, api_key, now):
     print(f"חדשים {len(new)}, טריים {len(fresh)}, אחרי סינון מקומי {len(good)} "
           f"(זבל {len(junk)}, כפול {len(dups)}), ממתינות לסיכום {len(st['pending'])}")
 
-    why = summary_due(u, now, settings, api_key)
+    why = summary_due(u, now, settings, api_key, manual)
     if why:
         summarize_pending(st, why, settings, sources, events, token, chat, api_key, now, stamp)
     maybe_daily(st, events, settings, api_key, now)   # אחרי הסיכום – כדי שיכלול את אירועי 22:00
@@ -966,27 +965,13 @@ def next_summary(now):
     return None
 
 
-def read_refresh(path=None):
-    """refresh.json מהאתר → זמן הבקשה, או None. קובץ חסר/שבור = אין בקשה."""
-    try:
-        with open(path or REFRESH_FILE, encoding="utf-8") as f:
-            raw = json.load(f)
-    except (OSError, ValueError):
-        return None
-    return parse_date(raw.get("requested", "")) if isinstance(raw, dict) and isinstance(raw.get("requested"), str) else None
-
-
-def summary_due(u, now, settings, api_key):
-    """'slot' / 'manual' / None. כל בקשה מטופלת פעם אחת – גם אם נדחתה (הגנת עלות)."""
+def summary_due(u, now, settings, api_key, manual=False):
+    """'slot' / 'manual' / None. manual = ריצה שהופעלה מכפתור "סכם עכשיו" (workflow_dispatch עם summarize)."""
     why = None
-    req = read_refresh()
-    done = parse_date(u.get("refresh_done", ""))
-    if req and (not done or req > done):
-        u["refresh_done"] = req.isoformat()
+    if manual:
+        u["refresh_at"] = now.isoformat(timespec="seconds")
         last = parse_date(u.get("last_ai", ""))
-        if now - req > timedelta(hours=REFRESH_MAX_AGE_H) or req - now > timedelta(minutes=10):
-            u["refresh_note"] = "בקשה ישנה – לא טופלה"
-        elif last and now - last < timedelta(minutes=MANUAL_MIN_GAP_MIN):
+        if last and now - last < timedelta(minutes=MANUAL_MIN_GAP_MIN):
             u["refresh_note"] = f"סיכום אחרון לפני פחות מ-{MANUAL_MIN_GAP_MIN} דקות – לא סוכם שוב"
         else:
             u["refresh_note"] = ""

@@ -22,7 +22,7 @@ from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from zoneinfo import ZoneInfo
 
-VERSION = "3.3.0"
+VERSION = "3.3.1"
 IL = ZoneInfo("Asia/Jerusalem")
 BASE = os.path.dirname(os.path.abspath(__file__))
 STATE_FILE = os.path.join(BASE, "state.json")
@@ -37,6 +37,7 @@ SITE_URL = "https://tomtom0506.github.io/tom-news/"
 # ---- הגנות עלות (אסור להחליש בלי אישור) ----
 MODEL = "claude-haiku-5-5"
 PRICE_IN, PRICE_OUT = 0.10, 0.50   # דולר למיליון טוקנים (Haiku 5.5, עד 100K)
+COST_RESET = "2026-12-11"          # איפוס חד-פעמי של מוני העלות (טעינת קרדיט חדשה). לשנות = איפוס נוסף
 COST_FACTOR = 2.5                  # החיוב בפועל יצא ~פי 2.5 מהחישוב (נ-11.2026: $2 נמדד מול ~$5 בפועל)
 MAX_CALLS_PER_DAY = 20             # תקרת קריאות AI ביום (כולל כושלות, כולל סיכום יומי)
 MAX_COST_PER_DAY = 0.10            # תקרת עלות יומית בדולרים, אחרי COST_FACTOR (כולל כושלות)
@@ -596,6 +597,8 @@ def write_status(st, settings, settings_ok, sources, now):
         "cap_cost": MAX_COST_PER_DAY,
         "cap_calls": MAX_CALLS_PER_DAY,
         "month_estimate": round(month_estimate(u, now), 3),
+        "spent_since": round(u.get("total_cost", 0.0), 4),
+        "cost_since": u.get("cost_since"),
         "paused_until": u.get("paused_until") if is_paused(u, now) else None,
         "summary": {"slots": [f"{h:02d}:00" for h in SUMMARY_SLOTS],
                     "next": (next_summary(now) or now).isoformat(timespec="seconds"),
@@ -848,6 +851,10 @@ def run(st, first_run, settings, sources, events, token, chat, api_key, now):
             for d in sorted(hist)[:-7]:
                 del hist[d]
         u.update(day=today, day_calls=0, day_cost=0.0, cap_notified=False)
+    if u.get("cost_reset") != COST_RESET:   # איפוס חד-פעמי: מכאן סופרים לפי החיוב האמיתי
+        u.update(cost_reset=COST_RESET, cost_since=now.isoformat(timespec="seconds"), day_cost=0.0,
+                 week_cost=0.0, total_cost=0.0, cost_hist={}, cap_notified=False)
+        print(f"מוני העלות אופסו ({COST_RESET})")
     if u.get("week") != week:
         if u.get("week") and st.get("stats"):
             tg_send(token, chat, weekly_report(st, src_names))

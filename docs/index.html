@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="robots" content="noindex, nofollow">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-L0ag1ETGBhOBryOEqVYl+w4bj1OT2yIRTZG2TT05AXw='; style-src 'unsafe-inline'; connect-src 'self' https://api.github.com; img-src 'self' data:; manifest-src 'self'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-mB7815DhocTXh9QPaEaJISTEHyBXvRBhnGEOdPP/BpE='; style-src 'unsafe-inline'; connect-src 'self' https://api.github.com; img-src 'self' data:; manifest-src 'self'; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
 <link rel="icon" href="icons/favicon-32.png" type="image/png" sizes="32x32">
@@ -290,9 +290,9 @@ function renderCost() {
   if (!st) { c.appendChild(el("p", {cls: "empty", text: "אין עדיין נתוני סטטוס מהבוט."})); return; }
   c.appendChild(el("div", {cls: "stats"},
     el("div", {cls: "stat"}, el("span", {cls: "muted", text: "עלות היום"}), el("b", {text: money(st.day_cost)}), el("span", {cls: "muted", text: "תקרה " + money(st.cap_cost) + " · " + (st.day_calls || 0) + "/" + (st.cap_calls || 0) + " קריאות"})),
-    el("div", {cls: "stat"}, el("span", {cls: "muted", text: "הערכה חודשית"}), el("b", {text: money(st.month_estimate)}), el("span", {cls: "muted", text: "גרסה " + str(st.version)}))));
+    el("div", {cls: "stat"}, el("span", {cls: "muted", text: "מצטבר מאז הטעינה"}), el("b", {text: money(st.spent_since)}), el("span", {cls: "muted", text: "הערכה חודשית " + money(st.month_estimate)}))));
   var since = st.cost_since ? new Date(str(st.cost_since)) : null;
-  if (since && !isNaN(since)) c.appendChild(el("p", {cls: "muted", text: "נוצל מאז הטעינה (" + dayLabel(ilDate(since)) + " " + ilTime(since) + "): " + money(st.spent_since) + " · הערכה לפי החיוב בפועל"}));
+  c.appendChild(el("p", {cls: "muted", text: (since && !isNaN(since) ? "מצטבר מאז " + dayLabel(ilDate(since)) + " " + ilTime(since) + " · " : "") + "לפי החיוב בפועל (×2.5) · גרסה " + str(st.version)}));
   var sm = st.summary && typeof st.summary === "object" ? st.summary : null;
   if (sm) {
     var nx = new Date(str(sm.next)), ls = sm.last ? new Date(str(sm.last)) : null;

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="robots" content="noindex, nofollow">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-Ll3WxYguxkbVV7MScNUOrEXLUvW39NlbyiPArcDu1+k='; style-src 'unsafe-inline'; connect-src 'self' https://api.github.com; img-src 'self' data:; manifest-src 'self'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-qcpp1LPA2DIHNTS9wWb/B6S2DHHWX7Qj2Q4XzjfGAkc='; style-src 'unsafe-inline'; connect-src 'self' https://api.github.com; img-src 'self' data:; manifest-src 'self'; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
 <link rel="icon" href="icons/favicon-32.png" type="image/png" sizes="32x32">
@@ -59,6 +59,7 @@ p{margin:4px 0}
 .btn:disabled{opacity:.5}
 .msg{margin-top:8px;font-size:14px}
 .msg.err{color:var(--red)}.msg.ok{color:var(--green)}
+.btn.alt{background:transparent;color:var(--accent);border:1px solid var(--accent);margin-inline-start:8px}
 .stats{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 .stat b{display:block;font-size:22px}
 .warn{color:var(--red)}
@@ -122,7 +123,8 @@ footer .link{background:none;border:0;color:var(--muted);font:inherit;font-size:
     <label class="muted" for="tok">טוקן</label>
     <input id="tok" name="password" type="password" autocomplete="current-password" placeholder="github_pat_…">
   </div>
-  <button class="btn" id="save" type="submit">שמור הגדרות</button>
+  <button class="btn" id="save" type="submit">שמור הגדרות</button><button class="btn alt" id="sumnow" type="button">סכם עכשיו</button>
+  <p class="muted" id="sumhint">"סכם עכשיו" מסכם את הידיעות שממתינות (תוך 1–3 דקות). משתמש באותו טוקן.</p>
   <div class="msg" id="savemsg" role="status"></div>
   </form>
 </section>
@@ -130,10 +132,11 @@ footer .link{background:none;border:0;color:var(--muted);font:inherit;font-size:
 </main>
 <script>
 "use strict";
-var SITE_VERSION = "3.2.1";
+var SITE_VERSION = "3.3.0";
 var REFRESH_MS = 5 * 60 * 1000;
 var OWNER = "tomtom0506", REPO = "tom-news", BRANCH = "main", PATH = "settings.json";
 var API = "https://api.github.com/repos/" + OWNER + "/" + REPO + "/contents/" + PATH;
+var REFRESH_API = "https://api.github.com/repos/" + OWNER + "/" + REPO + "/contents/refresh.json";
 var TOPICS = ["ביטחון", "פוליטיקה", "כלכלה", "עולם", "טכנולוגיה"];
 var DEFAULTS = {telegram_enabled: true, ai_enabled: true, topics: {}, source_countries: [], event_countries: [], sources: {}};
 TOPICS.forEach(function (t) { DEFAULTS.topics[t] = true; });
@@ -288,6 +291,14 @@ function renderCost() {
   c.appendChild(el("div", {cls: "stats"},
     el("div", {cls: "stat"}, el("span", {cls: "muted", text: "עלות היום"}), el("b", {text: money(st.day_cost)}), el("span", {cls: "muted", text: "תקרה " + money(st.cap_cost) + " · " + (st.day_calls || 0) + "/" + (st.cap_calls || 0) + " קריאות"})),
     el("div", {cls: "stat"}, el("span", {cls: "muted", text: "הערכה חודשית"}), el("b", {text: money(st.month_estimate)}), el("span", {cls: "muted", text: "גרסה " + str(st.version)}))));
+  var sm = st.summary && typeof st.summary === "object" ? st.summary : null;
+  if (sm) {
+    var nx = new Date(str(sm.next)), ls = sm.last ? new Date(str(sm.last)) : null;
+    c.appendChild(el("p", {cls: "muted", text: "סיכום AI: " + (Array.isArray(sm.slots) ? sm.slots.map(str).join(" · ") : "") +
+      (isNaN(nx) ? "" : " · הבא ב-" + ilTime(nx)) + (ls && !isNaN(ls) ? " · אחרון: " + dayLabel(ilDate(ls)) + " " + ilTime(ls) : "") +
+      " · ממתינות: " + (Number(sm.pending) || 0) + " ידיעות"}));
+    if (sm.refresh_note) c.appendChild(el("p", {cls: "warn", text: "\"סכם עכשיו\" האחרון: " + str(sm.refresh_note)}));
+  }
   if (st.paused_until) c.appendChild(el("p", {cls: "warn", text: "הסיכום מושהה אחרי כישלונות."}));
   if (st.settings_ok === false) c.appendChild(el("p", {cls: "warn", text: "settings.json לא תקין – הבוט משתמש בברירות מחדל. שמירה מכאן תתקן."}));
   if (Array.isArray(st.failed_sources) && st.failed_sources.length) c.appendChild(el("p", {cls: "muted", text: "מקורות שנכשלו בריצה האחרונה: " + st.failed_sources.join(", ")}));
@@ -337,8 +348,8 @@ function b64encode(text) { var b = new TextEncoder().encode(text), s = ""; for (
 function b64decode(b64) { var s = atob(b64.replace(/\s/g, "")), b = new Uint8Array(s.length); for (var i = 0; i < s.length; i++) b[i] = s.charCodeAt(i); return new TextDecoder().decode(b); }
 store("gh_token", null);   /* v3.0 שמר טוקן בטלפון – מוחקים אותו. מ-3.1 הטוקן לא נשמר בכלל */
 function ghHeaders(t) { var h = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}; if (t) h.Authorization = "Bearer " + t; return h; }
-function ghGet(t) {
-  return fetch(API + "?ref=" + BRANCH + "&t=" + Date.now(), {headers: ghHeaders(t), cache: "no-store"}).then(function (r) {
+function ghGet(t, url) {
+  return fetch((url || API) + "?ref=" + BRANCH + "&t=" + Date.now(), {headers: ghHeaders(t), cache: "no-store"}).then(function (r) {
     if (r.status === 404) return {sha: null, raw: null};
     if (!r.ok) throw new Error("GET " + r.status);
     return r.json().then(function (j) { var raw = null; try { raw = JSON.parse(b64decode(j.content || "")); } catch (e) { raw = null; } return {sha: j.sha, raw: raw}; });
@@ -356,10 +367,33 @@ $("saveform").addEventListener("submit", function (ev) {
     if (cur.sha) payload.sha = cur.sha;
     return fetch(API, {method: "PUT", headers: Object.assign({"Content-Type": "application/json"}, ghHeaders(tok)), body: JSON.stringify(payload)});
   }).then(function (r) {
-    if (r.ok) { $("tok").value = ""; S.raw = body; S.settings = normSettings(body); S.dirty = false; setMsg("נשמר. ייכנס לתוקף בריצה הבאה (עד ~20 דקות).", "ok"); return; }
+    if (r.ok) { $("tok").value = ""; S.raw = body; S.settings = normSettings(body); S.dirty = false; setMsg("נשמר. ייכנס לתוקף בריצה הבאה (עד ~10 דקות).", "ok"); return; }
     var why = r.status === 401 ? "הטוקן לא תקין או שפג תוקפו." : r.status === 403 || r.status === 404 ? "לטוקן אין הרשאת Contents: Read and write ל-tom-news." : r.status === 409 || r.status === 422 ? "הקובץ השתנה בינתיים – נסה שוב." : "שגיאה " + r.status;
     setMsg("לא נשמר: " + why, "err");
   }).catch(function () { setMsg("לא נשמר: אין חיבור ל-GitHub.", "err"); }).then(function () { btn.disabled = false; tok = ""; });
+});
+
+/* ---------- סכם עכשיו: כותב refresh.json; הבוט רץ מיד ומסכם (פעם ב-15 דק' לכל היותר) ---------- */
+$("sumnow").addEventListener("click", function () {
+  var btn = $("sumnow"); if (btn.disabled) return;
+  var tok = $("tok").value.trim();
+  if (!tok) { setMsg("לחץ על שדה הטוקן (Face ID) ואז על \"סכם עכשיו\".", "err"); return; }
+  if (S.settings && S.settings.ai_enabled === false) { setMsg("סיכום AI כבוי בהגדרות – הדלק ושמור קודם.", "err"); return; }
+  var sm = S.status && S.status.summary, gap = (sm && Number(sm.manual_gap_min)) || 15;
+  var last = sm && sm.last ? new Date(str(sm.last)) : null;
+  if (last && !isNaN(last) && Date.now() - last.getTime() < gap * 60000) {
+    setMsg("סיכום אחרון לפני " + Math.round((Date.now() - last.getTime()) / 60000) + " דקות. אפשר שוב בעוד " + Math.ceil(gap - (Date.now() - last.getTime()) / 60000) + " דקות.", "err"); return;
+  }
+  btn.disabled = true; setMsg("שולח בקשה…");
+  ghGet(tok, REFRESH_API).then(function (cur) {
+    var payload = {message: "refresh: summarize now from site", content: b64encode(JSON.stringify({requested: new Date().toISOString()}) + "\n"), branch: BRANCH};
+    if (cur.sha) payload.sha = cur.sha;
+    return fetch(REFRESH_API, {method: "PUT", headers: Object.assign({"Content-Type": "application/json"}, ghHeaders(tok)), body: JSON.stringify(payload)});
+  }).then(function (r) {
+    if (r.ok) { $("tok").value = ""; setMsg("נשלח. הסיכום יופיע תוך 1–3 דקות – לחץ ⟳ אחר כך.", "ok"); return; }
+    var why = r.status === 401 ? "הטוקן לא תקין או שפג תוקפו." : r.status === 403 || r.status === 404 ? "לטוקן אין הרשאת Contents: Read and write ל-tom-news." : r.status === 409 || r.status === 422 ? "נסה שוב." : "שגיאה " + r.status;
+    setMsg("לא נשלח: " + why, "err");
+  }).catch(function () { setMsg("לא נשלח: אין חיבור ל-GitHub.", "err"); }).then(function () { btn.disabled = false; tok = ""; });
 });
 
 /* ---------- load ---------- */
@@ -375,7 +409,9 @@ function load() {
     if (r[2] || first) S.daily = r[2];
     if (first) { S.raw = r[3] && r[3].raw ? r[3].raw : (S.status && S.status.settings) || null; S.settings = normSettings(S.raw); }
     var lr = S.status && new Date(S.status.last_run);
-    $("lastrun").textContent = lr && !isNaN(lr) ? "ריצה אחרונה: " + dayLabel(ilDate(lr)) + " " + ilTime(lr) : "אין עדיין נתונים מהבוט.";
+    var nxs = S.status && S.status.summary ? new Date(str(S.status.summary.next)) : null;
+    $("lastrun").textContent = (lr && !isNaN(lr) ? "ריצה אחרונה: " + dayLabel(ilDate(lr)) + " " + ilTime(lr) : "אין עדיין נתונים מהבוט.") +
+      (nxs && !isNaN(nxs) ? " · סיכום הבא " + ilTime(nxs) : "");
     renderToday(); buildFilters(); renderAll(); renderCost(); renderFooter();
     if (!S.dirty) renderForm();   /* לא מוחקים שינויים שעוד לא נשמרו */
   }).then(function () { $("refresh").classList.remove("spin"); }, function () { $("refresh").classList.remove("spin"); });

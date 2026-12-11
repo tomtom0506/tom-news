@@ -22,12 +22,13 @@ from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from zoneinfo import ZoneInfo
 
-VERSION = "3.2.1"
+VERSION = "3.3.0"
 IL = ZoneInfo("Asia/Jerusalem")
 BASE = os.path.dirname(os.path.abspath(__file__))
 STATE_FILE = os.path.join(BASE, "state.json")
 SOURCES_FILE = os.path.join(BASE, "sources.json")
 SETTINGS_FILE = os.path.join(BASE, "settings.json")
+REFRESH_FILE = os.path.join(BASE, "refresh.json")   # בקשת "סכם עכשיו" מהאתר
 CHANGELOG_FILE = os.path.join(BASE, "CHANGELOG.md")
 CHANGELOG_KEEP = 5                 # כמה גרסאות מוצגות ב"מה חדש" באתר
 DATA_DIR = os.path.join(BASE, "docs", "data")
@@ -36,16 +37,23 @@ SITE_URL = "https://tomtom0506.github.io/tom-news/"
 # ---- הגנות עלות (אסור להחליש בלי אישור) ----
 MODEL = "claude-haiku-5-5"
 PRICE_IN, PRICE_OUT = 0.10, 0.50   # דולר למיליון טוקנים (Haiku 5.5, עד 100K)
-MAX_CALLS_PER_DAY = 90             # תקרת קריאות AI ביום (כולל כושלות, כולל סיכום יומי)
-MAX_COST_PER_DAY = 0.15            # תקרת עלות יומית בדולרים (כולל כושלות)
-MIN_AI_INTERVAL_MIN = 20           # לכל היותר סיכום אחד כל 20 דקות
+COST_FACTOR = 2.5                  # החיוב בפועל יצא ~פי 2.5 מהחישוב (נ-11.2026: $2 נמדד מול ~$5 בפועל)
+MAX_CALLS_PER_DAY = 20             # תקרת קריאות AI ביום (כולל כושלות, כולל סיכום יומי)
+MAX_COST_PER_DAY = 0.10            # תקרת עלות יומית בדולרים, אחרי COST_FACTOR (כולל כושלות)
+SUMMARY_SLOTS = (7, 14, 22)        # סיכום AI רק בשעות האלה (שעון ישראל) – או בלחיצה על "סכם עכשיו"
+SUMMARY_WINDOW_H = 2               # אם הריצה בשעה המדויקת התפספסה – משלימים עד שעתיים אחרי
+MANUAL_MIN_GAP_MIN = 15            # "סכם עכשיו" לכל היותר פעם ב-15 דקות
+REFRESH_MAX_AGE_H = 2              # בקשת "סכם עכשיו" ישנה מזה – מתעלמים
+SUMMARY_MAX_CALLS = 2              # בכל סיכום: עד 2 קריאות (עד 50 ידיעות)
+PENDING_MAX = 150                  # תור ידיעות שממתינות לסיכום (החדשות נשמרות)
+PENDING_MAX_AGE = timedelta(hours=12)
 MAX_ITEMS_PER_CALL = 25            # לכל היותר ידיעות בקריאה אחת
 MAX_ITEM_CHARS = 300               # חיתוך כל ידיעה לפני השליחה ל-AI
 MAX_OUT_TOKENS = 4000
 FAIL_PAUSE_AFTER = 3               # אחרי 3 כישלונות ברצף – הפסקה
 FAIL_PAUSE_MIN = 60
 # ---- סיכום יומי ----
-DAILY_SLOTS = (8, 13, 19)          # שעון ישראל
+DAILY_SLOTS = (22,)                # שעון ישראל – סיכום יום אחד, אחרי סיכום 22:00
 DAILY_WINDOW_H = 2                 # החלון פתוח שעתיים מכל שעת התחלה
 DAILY_MAX_EVENTS = 60              # כמה אירועים של היום נשלחים ל-AI לכל היותר
 DAILY_MAX_TOKENS = 800
@@ -421,7 +429,7 @@ def extract_json(text, stop_reason=None):
 
 def account(u, stamp, tin, tout, stop):
     """כל קריאה – גם כושלת – נספרת בתקרות. מחזיר את העלות."""
-    cost = tin / 1e6 * PRICE_IN + tout / 1e6 * PRICE_OUT
+    cost = (tin / 1e6 * PRICE_IN + tout / 1e6 * PRICE_OUT) * COST_FACTOR
     u["day_calls"] = u.get("day_calls", 0) + 1
     u["week_calls"] = u.get("week_calls", 0) + 1
     u["day_cost"] = u.get("day_cost", 0.0) + cost
@@ -589,6 +597,11 @@ def write_status(st, settings, settings_ok, sources, now):
         "cap_calls": MAX_CALLS_PER_DAY,
         "month_estimate": round(month_estimate(u, now), 3),
         "paused_until": u.get("paused_until") if is_paused(u, now) else None,
+        "summary": {"slots": [f"{h:02d}:00" for h in SUMMARY_SLOTS],
+                    "next": (next_summary(now) or now).isoformat(timespec="seconds"),
+                    "last": u.get("last_ai"), "pending": len(st.get("pending", [])),
+                    "manual_gap_min": MANUAL_MIN_GAP_MIN,
+                    "refresh_done": u.get("refresh_done"), "refresh_note": u.get("refresh_note", "")},
         "failed_sources": [names.get(s, s) for s in st.get("last_failed", [])],
         "settings_ok": settings_ok,
         "changelog": read_changelog(),
@@ -652,9 +665,9 @@ def qa_check(u, now, src_names):
         avg_out = w.get("out", 0) / calls
         if avg_out > QA_MAX_AVG_OUT:
             issues.append(f"ממוצע {avg_out:.0f} טוקני תשובה לקריאה (תקין: ~2,500) – חשד לדליפת טוקנים")
-    proj = w.get("cost", 0.0) / hours * 24
-    if proj > MAX_COST_PER_DAY * 0.8:
-        issues.append(f"קצב עלות ${proj:.2f} ליום – קרוב לתקרה (${MAX_COST_PER_DAY})")
+    day_cost = u.get("day_cost", 0.0)   # הסיכומים מרוכזים ב-3 שעות – לכן בודקים את היום כולו, לא קצב
+    if day_cost > MAX_COST_PER_DAY * 0.8:
+        issues.append(f"עלות היום ${day_cost:.3f} – קרוב לתקרה (${MAX_COST_PER_DAY})")
     if w.get("truncs", 0):
         issues.append(f"{w['truncs']} תשובות נחתכו (max_tokens)")
     if w.get("fails", 0) >= 2:
@@ -683,7 +696,7 @@ def health_report(u, now):
 # ------------------------------------------------------------ סיכום יומי
 
 def daily_slot(now):
-    """מחזיר את שעת החלון הפתוח עכשיו (8/13/19) או None מחוץ לחלונות."""
+    """מחזיר את שעת החלון הפתוח עכשיו (22) או None מחוץ לחלונות."""
     h = now.astimezone(IL).hour
     for s in DAILY_SLOTS:
         if s <= h < s + DAILY_WINDOW_H:
@@ -701,7 +714,7 @@ def event_allowed(ev, settings):
 
 
 def maybe_daily(st, events, settings, api_key, now):
-    """daily.json – פעם אחת בכל חלון (8/13/19 שעון ישראל), קריאת AI אחת, נספרת בתקרות."""
+    """daily.json – פעם אחת ביום (22:00 שעון ישראל), קריאת AI אחת, נספרת בתקרות."""
     u = st["usage"]
     slot = daily_slot(now)
     if slot is None:
@@ -857,20 +870,11 @@ def run(st, first_run, settings, sources, events, token, chat, api_key, now):
         if u.get("version") != VERSION:
             tg_send(token, chat,
                     f"🟢 <b>גרסה {VERSION} פעילה</b>\n"
-                    f"מעכשיו כל הידיעות באתר, וכאן בטלגרם רק אירועים דחופים 🔴 והתראות מערכת.\n"
-                    f"סיכום יומי באתר ב-8:00, 13:00 ו-19:00.\n{SITE_URL}")
+                    f"סיכום AI רק ב-7:00, 14:00 ו-22:00, או בכפתור \"סכם עכשיו\" באתר (הגדרות).\n"
+                    f"דחופים 🔴 בטלגרם מגיעים בזמני הסיכום. סיכום היום באתר ב-22:00.\n{SITE_URL}")
     u["version"] = VERSION
 
-    if not first_run:
-        maybe_daily(st, events, settings, api_key, now)
-
     active = [s for s in sources if source_active(s, settings)]
-    ai_on = settings["ai_enabled"] and bool(api_key) and bool(active_topics(settings))
-    last_ai = parse_date(u.get("last_ai", ""))
-    if not first_run and ai_on and last_ai and now - last_ai < timedelta(minutes=MIN_AI_INTERVAL_MIN):
-        print(f"סיכום אחרון לפני פחות מ-{MIN_AI_INTERVAL_MIN} דק' – מחכה לריצה הבאה")
-        return
-
     print(f"מקורות פעילים: {len(active)}/{len(sources)}")
     items, failed = collect(active)
     st["last_failed"] = failed
@@ -903,32 +907,135 @@ def run(st, first_run, settings, sources, events, token, chat, api_key, now):
         bump(st, it["source"], "junk")
     for it in dups:
         bump(st, it["source"], "dup")
+    queue_add(st, good, now)
     print(f"חדשים {len(new)}, טריים {len(fresh)}, אחרי סינון מקומי {len(good)} "
-          f"(זבל {len(junk)}, כפול {len(dups)})")
+          f"(זבל {len(junk)}, כפול {len(dups)}), ממתינות לסיכום {len(st['pending'])}")
 
-    if not good:
-        return
-    if not settings["ai_enabled"]:
-        print("AI כבוי בהגדרות – הידיעות סומנו כנראו, בלי סיכום")
-        return
-    if not api_key:
-        print("אין ANTHROPIC_API_KEY – מדלג על סיכום")
-        return
-    if not active_topics(settings):
-        print("כל הנושאים כבויים – מדלג על סיכום")
-        return
-    if caps_reached(u):
-        if not u.get("cap_notified"):
-            tg_send(token, chat, f"⏸️ הגעתי לתקרה היומית (${u.get('day_cost', 0):.2f}, "
-                                 f"{u.get('day_calls', 0)} קריאות). ממשיך מחר.")
-            u["cap_notified"] = True
-        return
-    if is_paused(u, now):
-        print(f"מושהה עד {u.get('paused_until')}")
-        return
+    why = summary_due(u, now, settings, api_key)
+    if why:
+        summarize_pending(st, why, settings, sources, events, token, chat, api_key, now, stamp)
+    maybe_daily(st, events, settings, api_key, now)   # אחרי הסיכום – כדי שיכלול את אירועי 22:00
 
-    good.sort(key=lambda i: i["when"] or now)
-    batch = good[-MAX_ITEMS_PER_CALL:]
+
+# ------------------------------------------------------------ תור וזמני סיכום
+
+def queue_add(st, good, now):
+    """ידיעות שעברו סינון מקומי → תור. נשמרות בין ריצות עד הסיכום הבא (לא הולכות לאיבוד)."""
+    q = st.setdefault("pending", [])
+    for it in good:
+        q.append({"id": it["id"], "kind": it["kind"], "source": it["source"], "clean": it["clean"],
+                  "link": it.get("link", ""), "when": it["when"].isoformat() if it.get("when") else None,
+                  "added": now.isoformat()})
+    queue_prune(st, now)
+
+
+def queue_prune(st, now):
+    q = []
+    for it in st.get("pending", []):
+        t = parse_date(it.get("when") or it.get("added") or "")
+        if t and now - t <= PENDING_MAX_AGE:
+            q.append(it)
+    q.sort(key=lambda i: i.get("when") or i.get("added") or "")
+    st["pending"] = q[-PENDING_MAX:]
+
+
+def summary_slot(now):
+    """שעת הסיכום שהחלון שלה פתוח עכשיו (7/14/22) או None."""
+    h = now.astimezone(IL).hour
+    for s in SUMMARY_SLOTS:
+        if s <= h < s + SUMMARY_WINDOW_H:
+            return s
+    return None
+
+
+def next_summary(now):
+    il = now.astimezone(IL)
+    for add in range(0, 2):
+        d = (il + timedelta(days=add)).date()
+        for s in SUMMARY_SLOTS:
+            t = datetime(d.year, d.month, d.day, s, tzinfo=IL)
+            if t > il:
+                return t.astimezone(timezone.utc)
+    return None
+
+
+def read_refresh(path=None):
+    """refresh.json מהאתר → זמן הבקשה, או None. קובץ חסר/שבור = אין בקשה."""
+    try:
+        with open(path or REFRESH_FILE, encoding="utf-8") as f:
+            raw = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return parse_date(raw.get("requested", "")) if isinstance(raw, dict) and isinstance(raw.get("requested"), str) else None
+
+
+def summary_due(u, now, settings, api_key):
+    """'slot' / 'manual' / None. כל בקשה מטופלת פעם אחת – גם אם נדחתה (הגנת עלות)."""
+    why = None
+    req = read_refresh()
+    done = parse_date(u.get("refresh_done", ""))
+    if req and (not done or req > done):
+        u["refresh_done"] = req.isoformat()
+        last = parse_date(u.get("last_ai", ""))
+        if now - req > timedelta(hours=REFRESH_MAX_AGE_H) or req - now > timedelta(minutes=10):
+            u["refresh_note"] = "בקשה ישנה – לא טופלה"
+        elif last and now - last < timedelta(minutes=MANUAL_MIN_GAP_MIN):
+            u["refresh_note"] = f"סיכום אחרון לפני פחות מ-{MANUAL_MIN_GAP_MIN} דקות – לא סוכם שוב"
+        else:
+            u["refresh_note"] = ""
+            why = "manual"
+    slot = summary_slot(now)
+    if slot is not None:
+        key = f"{now.astimezone(IL).strftime('%Y-%m-%d')}@{slot}"
+        if u.get("sum_slot") != key:
+            u["sum_slot"] = key            # פעם אחת בכל חלון – גם אם ייכשל
+            why = why or "slot"
+    if why and not (settings["ai_enabled"] and api_key and active_topics(settings)):
+        print("זמן סיכום, אבל AI כבוי / אין מפתח / אין נושאים – מדלג")
+        if why == "manual":
+            u["refresh_note"] = "סיכום AI כבוי בהגדרות"
+        return None
+    return why
+
+
+def summarize_pending(st, why, settings, sources, events, token, chat, api_key, now, stamp):
+    """מסכם את התור: עד SUMMARY_MAX_CALLS קריאות של MAX_ITEMS_PER_CALL ידיעות (החדשות ביותר)."""
+    u = st["usage"]
+    queue_prune(st, now)
+    q = st["pending"]
+    if not q:
+        print(f"סיכום ({why}): אין ידיעות ממתינות – בלי AI")
+        u["last_ai"] = stamp
+        return
+    take = q[-MAX_ITEMS_PER_CALL * SUMMARY_MAX_CALLS:]
+    if len(q) > len(take):
+        print(f"{len(q) - len(take)} ידיעות ישנות בתור לא ייכנסו לסיכום")
+    chunks = [take[i:i + MAX_ITEMS_PER_CALL] for i in range(0, len(take), MAX_ITEMS_PER_CALL)]
+    for chunk in chunks:
+        if caps_reached(u):
+            if not u.get("cap_notified"):
+                tg_send(token, chat, f"⏸️ הגעתי לתקרה היומית (${u.get('day_cost', 0):.2f}, "
+                                     f"{u.get('day_calls', 0)} קריאות). ממשיך מחר.")
+                u["cap_notified"] = True
+            break
+        if is_paused(u, now):
+            print(f"מושהה עד {u.get('paused_until')}")
+            break
+        batch = [dict(it, when=parse_date(it["when"]) if it.get("when") else None) for it in chunk]
+        if not summarize_batch(st, batch, settings, sources, events, token, chat, api_key, now, stamp):
+            break
+        done = {it["id"] for it in chunk}
+        st["pending"] = [it for it in st["pending"] if it["id"] not in done]
+    else:
+        st["pending"] = []          # כל מה שלא נכנס (ישן מדי) – יוצא מהתור
+
+
+def summarize_batch(st, batch, settings, sources, events, token, chat, api_key, now, stamp):
+    """קריאת סיכום אחת (+ניסיון חוזר עם חצי כשנחתך). True = הצליח."""
+    u = st["usage"]
+    src_names = {s["id"]: s["name"] for s in sources}
+    src_by_id = {s["id"]: s for s in sources}
+    batch.sort(key=lambda i: i["when"] or now)
     cutoff = now - timedelta(hours=RECENT_EVENTS_HOURS)
     recent = [e for e in st.get("events", []) if parse_date(e["t"]) and parse_date(e["t"]) >= cutoff]
     recent = recent[-RECENT_EVENTS_KEEP:]
@@ -964,7 +1071,7 @@ def run(st, first_run, settings, sources, events, token, chat, api_key, now):
                                  f"{html.escape(str(err)[:200])}{hint}")
         elif u.get("fails") == 1 and hint:
             tg_send(token, chat, f"⚠️ הסיכום נכשל: {html.escape(str(err)[:200])}{hint}")
-        return
+        return False
     u["fails"] = 0
     u["last_ai"] = stamp
 
@@ -1019,6 +1126,7 @@ def run(st, first_run, settings, sources, events, token, chat, api_key, now):
         print(f"טלגרם כבוי בהגדרות – {len(urgent)} דחופים לא נשלחו (נשמרו באתר)")
     win_add(u, stamp, sent=sent_ok)
     print(f"נשמרו {len(kept)} אירועים לאתר, נשלחו לטלגרם {sent_ok}/{len(urgent)} דחופים")
+    return True
 
 
 if __name__ == "__main__":

@@ -525,6 +525,38 @@ class TestSchedule(unittest.TestCase):
         self.assertEqual(sm["refresh_note"], "")
         self.assertEqual(datetime.fromisoformat(sm["refresh_at"]), il(2026, 11, 27, 11, 20))
 
+    def test_manual_also_refreshes_daily(self):
+        def ai(req):
+            if req["system"] == nb.DAILY_PROMPT:
+                return {"s": "סיכום יום מעודכן.", "top": [1]}
+            return ai_events(("sec", 2, "IL"))(req)
+        b = Bot(self, il(2026, 11, 27, 20, 30), ai=ai)
+        b.manual = True
+        b.run()
+        self.assertEqual([c["system"] for c in b.ai_calls][-1], nb.DAILY_PROMPT, "סכם עכשיו מעדכן גם את סיכום היום")
+        d = b.data("daily.json")
+        self.assertEqual((d["date"], d["slot"], d["summary"]), ("2026-11-27", "20:30", "סיכום יום מעודכן."))
+        b.manual = False
+        b.now = il(2026, 11, 27, 22, 5)
+        b.run()
+        self.assertEqual(len(b.daily_calls()), 2, "סיכום 22:00 עדיין רץ")
+        self.assertEqual(b.data("daily.json")["slot"], "22:00")
+
+    def test_manual_daily_not_when_rejected_or_failed(self):
+        def boom(req):
+            raise RuntimeError("API 500")
+        b = Bot(self, il(2026, 11, 27, 11, 0), ai=boom)
+        b.manual = True
+        b.run()
+        self.assertEqual(b.daily_calls(), [], "הסיכום נכשל – לא מוסיפים קריאה לסיכום היום")
+        ok = Bot(self, il(2026, 11, 27, 11, 0), ai=lambda r: {"s": "x", "top": []} if r["system"] == nb.DAILY_PROMPT
+                 else ai_events(("sec", 2, "IL"))(r))
+        ok.manual = True
+        ok.run()
+        ok.now = il(2026, 11, 27, 11, 5)       # פחות מ-15 דקות – נדחה, בלי סיכום יום נוסף
+        ok.run()
+        self.assertEqual(len(ok.daily_calls()), 1)
+
     def test_manual_env_values_and_ai_off(self):
         for val in ("", "false", "False", "1", "yes"):
             b = Bot(self, il(2026, 11, 27, 11, 0))
@@ -600,6 +632,11 @@ class TestSite(unittest.TestCase):
     def page(self):
         with open(self.PAGE, encoding="utf-8") as f:
             return f.read()
+
+    def test_stale_daily_not_shown_as_today(self):
+        p = self.page()
+        self.assertIn("d.date !== ilDate(new Date())", p)
+        self.assertIn("todayTop()", p)
 
     def test_summarize_now_button(self):
         p = self.page()

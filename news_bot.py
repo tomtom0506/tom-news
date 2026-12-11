@@ -22,7 +22,7 @@ from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from zoneinfo import ZoneInfo
 
-VERSION = "3.4.0"
+VERSION = "3.4.1"
 IL = ZoneInfo("Asia/Jerusalem")
 BASE = os.path.dirname(os.path.abspath(__file__))
 STATE_FILE = os.path.join(BASE, "state.json")
@@ -714,16 +714,17 @@ def event_allowed(ev, settings):
     return not ec or ev.get("ec") in ec
 
 
-def maybe_daily(st, events, settings, api_key, now):
+def maybe_daily(st, events, settings, api_key, now, force=False):
     """daily.json – פעם אחת ביום (22:00 שעון ישראל), קריאת AI אחת, נספרת בתקרות."""
     u = st["usage"]
     slot = daily_slot(now)
-    if slot is None:
-        return False
     il = now.astimezone(IL)
     today = il.strftime("%Y-%m-%d")
-    key = f"{today}@{slot}"
-    if u.get("daily_slot") == key:
+    if slot is not None and u.get("daily_slot") != f"{today}@{slot}":
+        key, label = f"{today}@{slot}", f"{slot:02d}:00"
+    elif force:                  # "סכם עכשיו": סיכום יום מעודכן לשעה הזו (הגבלת 15 הדקות כבר נבדקה)
+        key, label = f"{today}@{il.strftime('%H:%M')}", il.strftime("%H:%M")
+    else:
         return False
     if not settings["ai_enabled"] or not api_key:
         print("סיכום יומי: AI כבוי – מדלג")
@@ -733,7 +734,7 @@ def maybe_daily(st, events, settings, api_key, now):
         return False
     todays = [e for e in events if (parse_date(e["t"]) or now).astimezone(IL).strftime("%Y-%m-%d") == today
               and event_allowed(e, settings)]
-    base = {"date": today, "slot": f"{slot:02d}:00", "generated": now.isoformat(timespec="seconds"),
+    base = {"date": today, "slot": label, "generated": now.isoformat(timespec="seconds"),
             "count": len(todays)}
     u["daily_slot"] = key        # פעם אחת בכל חלון – גם אם הקריאה תיכשל (הגנת עלות)
     if not todays:
@@ -918,9 +919,9 @@ def run(st, first_run, settings, sources, events, token, chat, api_key, now, man
           f"(זבל {len(junk)}, כפול {len(dups)}), ממתינות לסיכום {len(st['pending'])}")
 
     why = summary_due(u, now, settings, api_key, manual)
-    if why:
-        summarize_pending(st, why, settings, sources, events, token, chat, api_key, now, stamp)
-    maybe_daily(st, events, settings, api_key, now)   # אחרי הסיכום – כדי שיכלול את אירועי 22:00
+    ok = summarize_pending(st, why, settings, sources, events, token, chat, api_key, now, stamp) if why else False
+    # אחרי הסיכום – כדי שיכלול את אירועי 22:00. "סכם עכשיו" שהצליח מעדכן גם את סיכום היום
+    maybe_daily(st, events, settings, api_key, now, force=(why == "manual" and ok))
 
 
 # ------------------------------------------------------------ תור וזמני סיכום
@@ -998,7 +999,7 @@ def summarize_pending(st, why, settings, sources, events, token, chat, api_key, 
     if not q:
         print(f"סיכום ({why}): אין ידיעות ממתינות – בלי AI")
         u["last_ai"] = stamp
-        return
+        return True
     take = q[-MAX_ITEMS_PER_CALL * SUMMARY_MAX_CALLS:]
     if len(q) > len(take):
         print(f"{len(q) - len(take)} ידיעות ישנות בתור לא ייכנסו לסיכום")
@@ -1009,17 +1010,17 @@ def summarize_pending(st, why, settings, sources, events, token, chat, api_key, 
                 tg_send(token, chat, f"⏸️ הגעתי לתקרה היומית (${u.get('day_cost', 0):.2f}, "
                                      f"{u.get('day_calls', 0)} קריאות). ממשיך מחר.")
                 u["cap_notified"] = True
-            break
+            return False
         if is_paused(u, now):
             print(f"מושהה עד {u.get('paused_until')}")
-            break
+            return False
         batch = [dict(it, when=parse_date(it["when"]) if it.get("when") else None) for it in chunk]
         if not summarize_batch(st, batch, settings, sources, events, token, chat, api_key, now, stamp):
-            break
+            return False
         done = {it["id"] for it in chunk}
         st["pending"] = [it for it in st["pending"] if it["id"] not in done]
-    else:
-        st["pending"] = []          # כל מה שלא נכנס (ישן מדי) – יוצא מהתור
+    st["pending"] = []          # כל מה שלא נכנס (ישן מדי) – יוצא מהתור
+    return True
 
 
 def summarize_batch(st, batch, settings, sources, events, token, chat, api_key, now, stamp):

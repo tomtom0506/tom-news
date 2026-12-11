@@ -60,7 +60,7 @@ class Bot:
         elif settings is not None:
             write_json(os.path.join(self.dir, "settings.json"), settings)
         if state is None:   # מצב "ותיק" שקט: בלי דוח בריאות / הודעת גרסה / QA
-            state = {"seen": {}, "usage": {"version": nb.VERSION, "day": self.il_day(),
+            state = {"seen": {}, "usage": {"version": nb.VERSION, "day": self.il_day(), "cost_reset": nb.COST_RESET,
                                            "health_day": self.il_day(),
                                            "week": now.astimezone(nb.IL).strftime("%G-W%V"),
                                            "w3": {"start": now.isoformat()}}}
@@ -293,7 +293,7 @@ class TestDaily(unittest.TestCase):
     def test_daily_skipped_when_cap_reached(self):
         st = {"seen": {}, "usage": {"version": nb.VERSION, "day": "2026-11-27", "health_day": "2026-11-27",
                                     "week": "2026-W48", "w3": {"start": il(2026, 11, 27, 22).isoformat()},
-                                    "day_cost": nb.MAX_COST_PER_DAY}}
+                                    "day_cost": nb.MAX_COST_PER_DAY, "cost_reset": nb.COST_RESET}}
         b = Bot(self, il(2026, 11, 27, 22, 5), state=st, ai=self.daily_ai).run()
         self.assertEqual(b.ai_calls, [])
 
@@ -550,6 +550,27 @@ class TestSchedule(unittest.TestCase):
         self.assertGreater(sm["pending"], 0)
         late = Bot(self, il(2026, 11, 27, 23, 30)).run()
         self.assertEqual(datetime.fromisoformat(late.data("status.json")["summary"]["next"]), il(2026, 11, 28, 7, 0))
+
+    def test_one_time_cost_reset(self):
+        st = {"seen": {}, "usage": {"version": nb.VERSION, "day": "2026-12-11", "health_day": "2026-12-11",
+                                    "week": "2026-W50", "w3": {"start": il(2026, 12, 11, 17).isoformat()},
+                                    "day_cost": 0.14, "week_cost": 0.5, "total_cost": 2.02, "day_calls": 3,
+                                    "cost_hist": {"2026-12-07": 0.09}, "cap_notified": True}}
+        b = Bot(self, il(2026, 12, 11, 17, 30), state=st).run()
+        u = b.state()["usage"]
+        self.assertEqual((u["day_cost"], u["week_cost"], u["total_cost"], u["cost_hist"]), (0.0, 0.0, 0.0, {}))
+        self.assertEqual(u["day_calls"], 3, "מונה הקריאות להיום (תקרה) לא מתאפס")
+        self.assertEqual(u["cost_reset"], nb.COST_RESET)
+        status = b.data("status.json")
+        self.assertEqual(status["spent_since"], 0.0)
+        self.assertEqual(status["month_estimate"], 0.0)
+        b.now = il(2026, 12, 11, 22, 5)             # סיכום – נספר; ואין איפוס שני
+        b.ai = ai_events(("sec", 2, "IL"))
+        b.run()
+        u2 = b.state()["usage"]
+        self.assertGreater(u2["total_cost"], 0)
+        self.assertEqual(u2["cost_since"], u["cost_since"])
+        self.assertEqual(b.data("status.json")["spent_since"], round(u2["total_cost"], 4))
 
     def test_cost_factor_and_caps(self):
         u = {}

@@ -1,12 +1,13 @@
 name: news
 
 on:
-  push:                 # "סכם עכשיו" מהאתר: שמירת refresh.json מפעילה ריצה מיד
-    branches: [main]
-    paths: [refresh.json]
   schedule:
     - cron: "*/30 * * * *"
   workflow_dispatch:
+    inputs:
+      summarize:        # "סכם עכשיו" מהאתר (טוקן Actions בלבד). cron-job.org שולח בלי – איסוף בלבד
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -22,7 +23,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: main     # תמיד הגרסה העדכנית – כדי לראות בקשת "סכם עכשיו" שנשמרה אחרי שהריצה נוצרה
+          ref: main     # תמיד הגרסה העדכנית של main
 
       - uses: actions/setup-python@v5
         with:
@@ -33,6 +34,7 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          SUMMARIZE_NOW: ${{ inputs.summarize }}
         run: python news_bot.py
 
       - name: Save state

@@ -116,6 +116,7 @@ class Bot:
         with mock.patch.multiple(nb, STATE_FILE=os.path.join(d, "state.json"),
                                  SOURCES_FILE=os.path.join(d, "sources.json"),
                                  SETTINGS_FILE=os.path.join(d, "settings.json"),
+                                 REFRESH_FILE=os.path.join(d, "refresh.json"),
                                  DATA_DIR=os.path.join(d, "docs", "data"),
                                  datetime=FakeDT, fetch=self.fetch, claude_request=self.claude,
                                  tg_send=self.send), \
@@ -129,6 +130,9 @@ class Bot:
     def data(self, name):
         p = os.path.join(self.dir, "docs", "data", name)
         return read_json(p) if os.path.exists(p) else None
+
+    def request_refresh(self, when):
+        write_json(os.path.join(self.dir, "refresh.json"), {"requested": when.isoformat()})
 
     def state(self):
         return read_json(os.path.join(self.dir, "state.json"))
@@ -153,7 +157,7 @@ def ai_events(*specs):
     return f
 
 
-NOON = il(2026, 11, 27, 11, 0)   # מחוץ לחלונות הסיכום היומי
+NOON = il(2026, 11, 27, 14, 10)  # בתוך חלון סיכום (14:00), מחוץ לחלון הסיכום היומי (22:00)
 
 
 class TestAiSwitch(unittest.TestCase):
@@ -255,49 +259,46 @@ class TestTelegram(unittest.TestCase):
 
 
 class TestDaily(unittest.TestCase):
+    """סיכום יומי: פעם אחת ביום, בחלון 22:00–24:00, אחרי סיכום 22:00."""
     def daily_ai(self, req):
         if req["system"] == nb.DAILY_PROMPT:
             return {"s": "יום עמוס. שני משפטים.", "top": [1, 2, 99, "x"]}
         return ai_events(("sec", 2, "IL"), ("pol", 3, "IL"))(req)
 
-    def test_only_in_windows_once_per_window(self):
-        b = Bot(self, il(2026, 11, 27, 7, 30), ai=self.daily_ai)
-        b.run()                                   # לפני 8:00 – אין סיכום יומי (אבל נוצרים אירועים)
+    def test_only_in_window_once_per_day(self):
+        b = Bot(self, il(2026, 11, 27, 14, 5), ai=self.daily_ai)
+        b.run()                                   # 14:00 – סיכום רגיל, בלי סיכום יומי
         self.assertEqual(b.daily_calls(), [])
         self.assertGreater(len(b.data("events.json")["events"]), 0)
-        for t, expect in [((8, 5), 1), ((8, 25), 1), ((9, 50), 1), ((10, 5), 1), ((12, 59), 1),
-                          ((13, 0), 2), ((14, 40), 2), ((19, 10), 3), ((20, 59), 3), ((21, 30), 3)]:
+        for t, expect in [((19, 0), 0), ((21, 59), 0), ((22, 5), 1), ((22, 40), 1), ((23, 50), 1)]:
             b.now = il(2026, 11, 27, *t)
             b.run()
             self.assertEqual(len(b.daily_calls()), expect, f"בשעה {t}")
         d = b.data("daily.json")
-        self.assertEqual(d["slot"], "19:00")
+        self.assertEqual(d["slot"], "22:00")
         self.assertEqual(d["summary"], "יום עמוס. שני משפטים.")
         self.assertTrue(1 <= len(d["top"]) <= 4)
         self.assertTrue(all("h" in e for e in d["top"]))
-        b.now = il(2026, 11, 28, 7, 0)            # יום חדש: אירועים מהבוקר
+        b.now = il(2026, 11, 28, 22, 1)           # יום חדש
         b.run()
-        b.now = il(2026, 11, 28, 8, 1)            # חלון חדש
-        b.run()
-        self.assertEqual(len(b.daily_calls()), 4)
+        self.assertEqual(len(b.daily_calls()), 2)
 
-    def test_daily_counted_in_caps(self):
-        b = Bot(self, il(2026, 11, 27, 7, 30), ai=self.daily_ai).run()
-        calls_before = b.state()["usage"]["day_calls"]
-        b.now = il(2026, 11, 27, 8, 5)
-        b.run()
-        u = b.state()["usage"]
-        self.assertEqual(u["day_calls"], calls_before + 2, "סיכום רגיל + סיכום יומי")
+    def test_daily_runs_after_22_summary_and_counted(self):
+        b = Bot(self, il(2026, 11, 27, 22, 5), ai=self.daily_ai).run()
+        self.assertEqual([c["system"] for c in b.ai_calls], [nb.SYSTEM_PROMPT, nb.DAILY_PROMPT],
+                         "קודם הסיכום של 22:00, אחריו סיכום היום (שכולל אותו)")
+        self.assertEqual(b.state()["usage"]["day_calls"], 2)
+        self.assertGreater(b.data("daily.json")["count"], 0)
 
     def test_daily_skipped_when_cap_reached(self):
         st = {"seen": {}, "usage": {"version": nb.VERSION, "day": "2026-11-27", "health_day": "2026-11-27",
-                                    "week": "2026-W48", "w3": {"start": il(2026, 11, 27, 8).isoformat()},
+                                    "week": "2026-W48", "w3": {"start": il(2026, 11, 27, 22).isoformat()},
                                     "day_cost": nb.MAX_COST_PER_DAY}}
-        b = Bot(self, il(2026, 11, 27, 8, 5), state=st, ai=self.daily_ai).run()
+        b = Bot(self, il(2026, 11, 27, 22, 5), state=st, ai=self.daily_ai).run()
         self.assertEqual(b.ai_calls, [])
 
     def test_daily_empty_day_no_ai(self):
-        b = Bot(self, il(2026, 11, 27, 8, 5), settings={"ai_enabled": True},
+        b = Bot(self, il(2026, 11, 27, 22, 5),
                 ai=lambda r: {"events": []} if r["system"] == nb.SYSTEM_PROMPT else self.fail("לא אמור לקרוא AI"))
         b.run()
         self.assertEqual(b.daily_calls(), [])
@@ -310,15 +311,12 @@ class TestDaily(unittest.TestCase):
             if req["system"] == nb.DAILY_PROMPT:
                 return ("לא JSON", 100, 50, "end_turn")
             return ai_events(("sec", 2, "IL"))(req)
-        b = Bot(self, il(2026, 11, 27, 7, 30), ai=ai).run()
-        b.now = il(2026, 11, 27, 8, 5)
+        b = Bot(self, il(2026, 11, 27, 22, 5), ai=ai).run()
+        b.now = il(2026, 11, 27, 22, 30)
         b.run()
-        b.now = il(2026, 11, 27, 8, 30)
-        b.run()
-        self.assertEqual(len(b.daily_calls()), 1, "כישלון לא גורר ניסיון חוזר באותו חלון")
+        self.assertEqual(len(b.daily_calls()), 1, "כישלון לא גורר ניסיון חוזר באותו יום")
         self.assertIsNone(b.data("daily.json"))
-        # 3 סיכומים רגילים (7:30, 8:05, 8:30) + קריאה יומית כושלת אחת – גם היא נספרת
-        self.assertEqual(b.state()["usage"]["day_calls"], 4, "גם הקריאה הכושלת נספרה")
+        self.assertEqual(b.state()["usage"]["day_calls"], 2, "גם הקריאה הכושלת נספרת")
 
 
 class TestSettingsFile(unittest.TestCase):
@@ -442,20 +440,132 @@ class TestDataAndCost(unittest.TestCase):
         b = Bot(self, NOON, ai=ai_events(("sec", 3, "IL"))).run()
         self.assertEqual(b.state()["usage"]["w24"]["sent"], 1)
 
-    def test_interval_respected(self):
-        b = Bot(self, NOON, ai=ai_events(("sec", 2, "IL"))).run()
-        b.now = NOON + timedelta(minutes=10)
-        b.run()
-        self.assertEqual(len(b.summary_calls()), 1)
-        b.now = NOON + timedelta(minutes=21)
-        b.run()
-        self.assertEqual(len(b.summary_calls()), 2)
-
     def test_first_run(self):
         b = Bot(self, NOON, state=False).run()
         self.assertEqual(b.ai_calls, [])
         self.assertEqual(len(b.sent), 1)
         self.assertIsNotNone(b.data("status.json"))
+
+
+class TestSchedule(unittest.TestCase):
+    """v3.3: סיכום AI רק ב-7/14/22 או ב"סכם עכשיו". בינתיים – איסוף לתור, בלי AI."""
+    def test_no_ai_outside_slots_items_queued_then_summarized(self):
+        b = Bot(self, il(2026, 11, 27, 11, 0), ai=ai_events(("sec", 2, "IL")))
+        b.run()
+        self.assertEqual(b.ai_calls, [])
+        queued = len(b.state()["pending"])
+        self.assertGreater(queued, 0, "הידיעות נשמרות בתור ולא נזרקות")
+        b.now = il(2026, 11, 27, 12, 0)
+        b.run()
+        self.assertEqual(b.ai_calls, [])
+        b.now = il(2026, 11, 27, 14, 3)
+        b.run()
+        self.assertEqual(len(b.summary_calls()), 2, "יותר מ-25 ממתינות – שתי קריאות")
+        sent_ids = sum(len(c["user"]["items"]) for c in b.summary_calls())
+        self.assertLessEqual(sent_ids, nb.MAX_ITEMS_PER_CALL * nb.SUMMARY_MAX_CALLS)
+        self.assertEqual(b.state()["pending"], [], "אחרי סיכום מוצלח התור מתרוקן")
+
+    def test_once_per_slot_and_all_three_slots(self):
+        b = Bot(self, il(2026, 11, 27, 7, 0), ai=ai_events(("sec", 2, "IL")))
+        b.run()
+        runs_with_ai = [(7, 0)] if b.summary_calls() else []
+        for t in [(7, 30), (8, 59), (9, 0), (13, 59), (14, 0), (15, 50), (16, 0), (22, 0), (23, 59)]:
+            before = len(b.summary_calls())
+            b.now = il(2026, 11, 27, *t)
+            b.run()
+            if len(b.summary_calls()) > before:
+                runs_with_ai.append(t)
+        self.assertEqual(runs_with_ai, [(7, 0), (14, 0), (22, 0)], "סיכום אחד בכל אחת מ-7/14/22")
+
+    def test_slot_catch_up_within_window_only(self):
+        b = Bot(self, il(2026, 11, 27, 8, 40), ai=ai_events(("sec", 2, "IL"))).run()
+        self.assertEqual(len(b.summary_calls()), 1, "ריצת 7:00 התפספסה – משלימים עד 9:00")
+        b2 = Bot(self, il(2026, 11, 27, 9, 5), ai=ai_events(("sec", 2, "IL"))).run()
+        self.assertEqual(b2.ai_calls, [])
+
+    def test_old_queue_items_dropped(self):
+        b = Bot(self, il(2026, 11, 27, 23, 30)).run()   # אחרי סיכום 22 (החלון פתוח עד 24) – נכנסות לתור
+        b.now = il(2026, 11, 28, 1, 0)
+        b.run()
+        n = len(b.state()["pending"])
+        self.assertGreater(n, 0)
+        nb_ = nb
+        st = b.state()
+        nb_.queue_prune(st, il(2026, 11, 28, 13, 30))
+        self.assertLess(len(st["pending"]), n, "ידיעות מלפני יותר מ-12 שעות יוצאות מהתור")
+
+    def test_ai_failure_keeps_queue(self):
+        def boom(req):
+            raise RuntimeError("API 500")
+        b = Bot(self, il(2026, 11, 27, 11, 0), ai=boom).run()
+        n = len(b.state()["pending"])
+        b.now = il(2026, 11, 27, 14, 5)
+        b.run()
+        self.assertEqual(len(b.ai_calls), 1, "שגיאת API – לא ממשיכים לקריאה השנייה")
+        self.assertGreaterEqual(len(b.state()["pending"]), n, "הידיעות נשארות לסיכום הבא")
+
+    def test_manual_refresh(self):
+        b = Bot(self, il(2026, 11, 27, 11, 0), ai=ai_events(("sec", 2, "IL")))
+        b.request_refresh(il(2026, 11, 27, 10, 59))
+        b.run()
+        self.assertEqual(len(b.summary_calls()), 1, "סכם עכשיו – מסכם מחוץ לשעות")
+        b.now = il(2026, 11, 27, 11, 2)
+        b.run()
+        self.assertEqual(len(b.summary_calls()), 1, "אותה בקשה לא מטופלת פעמיים")
+        b.request_refresh(il(2026, 11, 27, 11, 5))
+        b.now = il(2026, 11, 27, 11, 6)
+        b.run()
+        self.assertEqual(len(b.summary_calls()), 1, "פחות מ-15 דקות מהסיכום הקודם – לא מסכם")
+        self.assertIn("15", b.data("status.json")["summary"]["refresh_note"])
+        b.request_refresh(il(2026, 11, 27, 11, 20))
+        b.now = il(2026, 11, 27, 11, 21)
+        b.run()
+        self.assertGreaterEqual(len(b.summary_calls()), 2)
+        self.assertEqual(b.state()["pending"], [])
+        self.assertEqual(b.data("status.json")["summary"]["refresh_note"], "")
+
+    def test_manual_refresh_stale_future_broken_or_ai_off(self):
+        b = Bot(self, il(2026, 11, 27, 11, 0))
+        b.request_refresh(il(2026, 11, 27, 8, 0))      # בקשה ישנה (3 שעות)
+        b.run()
+        b.request_refresh(il(2026, 11, 27, 12, 0))     # בקשה "מהעתיד"
+        b.now = il(2026, 11, 27, 11, 10)
+        b.run()
+        with open(os.path.join(b.dir, "refresh.json"), "w") as f:
+            f.write("{broken")
+        b.now = il(2026, 11, 27, 11, 20)
+        b.run()
+        self.assertEqual(b.ai_calls, [])
+        off = Bot(self, il(2026, 11, 27, 11, 0), settings={"ai_enabled": False})
+        off.request_refresh(il(2026, 11, 27, 10, 59))
+        off.run()
+        self.assertEqual(off.ai_calls, [])
+        self.assertIn("כבוי", off.data("status.json")["summary"]["refresh_note"])
+
+    def test_status_has_summary_info(self):
+        b = Bot(self, il(2026, 11, 27, 17, 0)).run()
+        sm = b.data("status.json")["summary"]
+        self.assertEqual(sm["slots"], ["07:00", "14:00", "22:00"])
+        self.assertEqual(datetime.fromisoformat(sm["next"]), il(2026, 11, 27, 22, 0))
+        self.assertGreater(sm["pending"], 0)
+        late = Bot(self, il(2026, 11, 27, 23, 30)).run()
+        self.assertEqual(datetime.fromisoformat(late.data("status.json")["summary"]["next"]), il(2026, 11, 28, 7, 0))
+
+    def test_cost_factor_and_caps(self):
+        u = {}
+        cost = nb.account(u, NOON.isoformat(), 1000, 500, "end_turn")
+        self.assertAlmostEqual(cost, (1000 * nb.PRICE_IN + 500 * nb.PRICE_OUT) / 1e6 * nb.COST_FACTOR)
+        self.assertLessEqual(nb.MAX_COST_PER_DAY, 0.15, "אסור להחליש את התקרה")
+        self.assertLessEqual(nb.MAX_CALLS_PER_DAY, 90)
+        self.assertLessEqual(nb.MAX_ITEMS_PER_CALL, 25)
+
+    def test_qa_cost_alert_uses_day_cost_not_burst_rate(self):
+        start = NOON - timedelta(hours=3, minutes=1)
+        u = {"w3": {"start": start.isoformat(), "runs": 18, "calls": 2, "cost": 0.01, "out": 4000},
+             "day_cost": 0.01}
+        self.assertEqual(nb.qa_check(u, NOON, {}), [], "סיכום מרוכז אחד לא אמור להתריע")
+        u = {"w3": {"start": start.isoformat(), "runs": 18}, "day_cost": nb.MAX_COST_PER_DAY * 0.9}
+        self.assertTrue(any("תקרה" in i for i in nb.qa_check(u, NOON, {})))
 
 
 class TestSite(unittest.TestCase):
@@ -464,6 +574,12 @@ class TestSite(unittest.TestCase):
     def page(self):
         with open(self.PAGE, encoding="utf-8") as f:
             return f.read()
+
+    def test_summarize_now_button(self):
+        p = self.page()
+        self.assertIn('id="sumnow"', p)
+        self.assertIn("contents/refresh.json", p)
+        self.assertNotIn("dispatches", p, "סכם עכשיו לא צריך הרשאת Actions")
 
     def test_csp_hash_matches_script(self):
         p = self.page()

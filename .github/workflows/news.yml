@@ -1,6 +1,9 @@
 name: news
 
 on:
+  push:                 # "סכם עכשיו" מהאתר: שמירת refresh.json מפעילה ריצה מיד
+    branches: [main]
+    paths: [refresh.json]
   schedule:
     - cron: "*/30 * * * *"
   workflow_dispatch:
@@ -18,6 +21,8 @@ jobs:
     timeout-minutes: 6
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main     # תמיד הגרסה העדכנית – כדי לראות בקשת "סכם עכשיו" שנשמרה אחרי שהריצה נוצרה
 
       - uses: actions/setup-python@v5
         with:

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="robots" content="noindex, nofollow">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-qWwLxQSU9GcH2B2pkn6+SASajLBg0JJiXXq2zAq61Dg='; style-src 'unsafe-inline'; connect-src 'self' https://api.github.com; img-src 'self' data:; manifest-src 'self'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-DoBwQ3dzre52uDI0r39EdDIN7GuAO8BFGXs5x1bucHw='; style-src 'unsafe-inline'; connect-src 'self' https://api.github.com; img-src 'self' data:; manifest-src 'self'; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
 <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
 <link rel="icon" href="icons/favicon-32.png" type="image/png" sizes="32x32">
@@ -153,7 +153,7 @@ footer .link{background:none;border:0;color:var(--muted);font:inherit;font-size:
 </main>
 <script>
 "use strict";
-var SITE_VERSION = "3.4.0";
+var SITE_VERSION = "3.4.1";
 var REFRESH_MS = 5 * 60 * 1000;
 var OWNER = "tomtom0506", REPO = "tom-news", BRANCH = "main", PATH = "settings.json";
 var API = "https://api.github.com/repos/" + OWNER + "/" + REPO + "/contents/" + PATH;
@@ -235,15 +235,21 @@ function eventCard(e, big) {
 function renderToday() {
   var box = clear($("daily")), top = clear($("top")), d = S.daily;
   box.appendChild(el("h2", {text: "סיכום היום"}));
-  if (!d || !d.date) {
-    box.appendChild(el("p", {cls: "empty", text: "עוד אין סיכום יומי. הוא נוצר ב-8:00, ב-13:00 וב-19:00."}));
+  if (!d || !d.date || d.date !== ilDate(new Date())) {   /* סיכום ישן לא מוצג כאילו הוא של היום */
+    box.appendChild(el("p", {cls: "empty", text: "סיכום היום יתעדכן ב-22:00, או בלחיצה על \"סכם עכשיו\"."}));
+    todayTop().forEach(function (e) { top.appendChild(eventCard(e, true)); });
     return;
   }
-  var stale = d.date !== ilDate(new Date());
-  box.appendChild(el("p", {cls: "muted", text: (stale ? "מ-" + dayLabel(d.date) + " · " : "") + "עודכן ב-" + str(d.slot) + " · " + (d.count || 0) + " אירועים"}));
+  box.appendChild(el("p", {cls: "muted", text: "עודכן ב-" + str(d.slot) + " · " + (d.count || 0) + " אירועים"}));
   if (d.summary) box.appendChild(el("p", {text: str(d.summary)}));
   else box.appendChild(el("p", {cls: "empty", text: "לא היו אירועים לסכם בחלון הזה."}));
   (Array.isArray(d.top) ? d.top : []).forEach(function (e) { top.appendChild(eventCard(e, true)); });
+}
+
+function todayTop() {   /* החשובים של היום מהסיכומים שכבר רצו – בלי AI */
+  var today = ilDate(new Date());
+  return S.events.filter(function (e) { var t = new Date(str(e.t)); return !isNaN(t) && ilDate(t) === today; })
+    .sort(function (a, b) { return (Number(b.imp) || 0) - (Number(a.imp) || 0) || (str(b.t) > str(a.t) ? 1 : -1); }).slice(0, 4);
 }
 
 /* ---------- all ---------- */

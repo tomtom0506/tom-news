@@ -22,7 +22,7 @@ from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from zoneinfo import ZoneInfo
 
-VERSION = "3.4.1"
+VERSION = "3.5.0"
 IL = ZoneInfo("Asia/Jerusalem")
 BASE = os.path.dirname(os.path.abspath(__file__))
 STATE_FILE = os.path.join(BASE, "state.json")
@@ -52,7 +52,7 @@ MAX_OUT_TOKENS = 4000
 FAIL_PAUSE_AFTER = 3               # אחרי 3 כישלונות ברצף – הפסקה
 FAIL_PAUSE_MIN = 60
 # ---- סיכום יומי ----
-DAILY_SLOTS = (22,)                # שעון ישראל – סיכום יום אחד, אחרי סיכום 22:00
+DAILY_SLOTS = SUMMARY_SLOTS        # סיכום היום מתעדכן אחרי כל סיכום: 7:00 (הלילה), 14:00, 22:00 (כל היום)
 DAILY_WINDOW_H = 2                 # החלון פתוח שעתיים מכל שעת התחלה
 DAILY_MAX_EVENTS = 60              # כמה אירועים של היום נשלחים ל-AI לכל היותר
 DAILY_MAX_TOKENS = 800
@@ -697,7 +697,7 @@ def health_report(u, now):
 # ------------------------------------------------------------ סיכום יומי
 
 def daily_slot(now):
-    """מחזיר את שעת החלון הפתוח עכשיו (22) או None מחוץ לחלונות."""
+    """מחזיר את שעת החלון הפתוח עכשיו (7/14/22) או None מחוץ לחלונות."""
     h = now.astimezone(IL).hour
     for s in DAILY_SLOTS:
         if s <= h < s + DAILY_WINDOW_H:
@@ -715,7 +715,7 @@ def event_allowed(ev, settings):
 
 
 def maybe_daily(st, events, settings, api_key, now, force=False):
-    """daily.json – פעם אחת ביום (22:00 שעון ישראל), קריאת AI אחת, נספרת בתקרות."""
+    """daily.json – פעם אחת בכל חלון (7/14/22 שעון ישראל), אחרי סיכום הידיעות. קריאת AI אחת, נספרת בתקרות."""
     u = st["usage"]
     slot = daily_slot(now)
     il = now.astimezone(IL)
@@ -878,7 +878,7 @@ def run(st, first_run, settings, sources, events, token, chat, api_key, now, man
             tg_send(token, chat,
                     f"🟢 <b>גרסה {VERSION} פעילה</b>\n"
                     f"סיכום AI רק ב-7:00, 14:00 ו-22:00, או בכפתור \"סכם עכשיו\" באתר (הגדרות).\n"
-                    f"דחופים 🔴 בטלגרם מגיעים בזמני הסיכום. סיכום היום באתר ב-22:00.\n{SITE_URL}")
+                    f"דחופים 🔴 בטלגרם מגיעים בזמני הסיכום. סיכום היום באתר מתעדכן אחרי כל סיכום.\n{SITE_URL}")
     u["version"] = VERSION
 
     active = [s for s in sources if source_active(s, settings)]

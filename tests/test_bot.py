@@ -258,18 +258,17 @@ class TestTelegram(unittest.TestCase):
 
 
 class TestDaily(unittest.TestCase):
-    """סיכום יומי: פעם אחת ביום, בחלון 22:00–24:00, אחרי סיכום 22:00."""
+    """סיכום היום: אחרי כל סיכום (7/14/22), פעם אחת בכל חלון."""
     def daily_ai(self, req):
         if req["system"] == nb.DAILY_PROMPT:
             return {"s": "יום עמוס. שני משפטים.", "top": [1, 2, 99, "x"]}
         return ai_events(("sec", 2, "IL"), ("pol", 3, "IL"))(req)
 
-    def test_only_in_window_once_per_day(self):
-        b = Bot(self, il(2026, 11, 27, 14, 5), ai=self.daily_ai)
-        b.run()                                   # 14:00 – סיכום רגיל, בלי סיכום יומי
-        self.assertEqual(b.daily_calls(), [])
-        self.assertGreater(len(b.data("events.json")["events"]), 0)
-        for t, expect in [((19, 0), 0), ((21, 59), 0), ((22, 5), 1), ((22, 40), 1), ((23, 50), 1)]:
+    def test_after_each_slot_once_per_window(self):
+        b = Bot(self, il(2026, 11, 27, 11, 0), ai=self.daily_ai)
+        b.run()                                   # מחוץ לחלונות – אין כלום
+        self.assertEqual(b.ai_calls, [])
+        for t, expect in [((14, 5), 1), ((14, 40), 1), ((15, 59), 1), ((19, 0), 1), ((22, 5), 2), ((23, 50), 2)]:
             b.now = il(2026, 11, 27, *t)
             b.run()
             self.assertEqual(len(b.daily_calls()), expect, f"בשעה {t}")
@@ -278,9 +277,12 @@ class TestDaily(unittest.TestCase):
         self.assertEqual(d["summary"], "יום עמוס. שני משפטים.")
         self.assertTrue(1 <= len(d["top"]) <= 4)
         self.assertTrue(all("h" in e for e in d["top"]))
-        b.now = il(2026, 11, 28, 22, 1)           # יום חדש
+        b.now = il(2026, 11, 28, 7, 1)            # יום חדש – סיכום בוקר על הלילה
         b.run()
-        self.assertEqual(len(b.daily_calls()), 2)
+        self.assertEqual(len(b.daily_calls()), 3)
+        d = b.data("daily.json")
+        self.assertEqual((d["date"], d["slot"]), ("2026-11-28", "07:00"))
+        self.assertGreater(d["count"], 0, "סיכום הבוקר כולל את אירועי 7:00")
 
     def test_daily_runs_after_22_summary_and_counted(self):
         b = Bot(self, il(2026, 11, 27, 22, 5), ai=self.daily_ai).run()
@@ -635,8 +637,12 @@ class TestSite(unittest.TestCase):
 
     def test_stale_daily_not_shown_as_today(self):
         p = self.page()
-        self.assertIn("d.date !== ilDate(new Date())", p)
+        self.assertIn("d.date === ilDate(new Date())", p)
+        self.assertIn("ilHour(new Date()) < MORNING_DONE_H", p)
+        self.assertIn("var MORNING_DONE_H = 9;", p)
         self.assertIn("todayTop()", p)
+        self.assertIn("כנראה תקלה", p)
+        self.assertNotIn("יתעדכן ב-22:00", p)
 
     def test_summarize_now_button(self):
         p = self.page()
